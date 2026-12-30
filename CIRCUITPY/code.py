@@ -43,6 +43,7 @@ def clock_ms():
     return time.monotonic_ns() // 1000000
 
 # ---- PWM servo on GPIO6: 50 Hz, pulse 500-3000 us ----
+# Stay low until a manual SW7 change. Even a home pulse can cause motion.
 pwm = pwmio.PWMOut(pin.GPIO6, frequency=50, duty_cycle=0)
 
 # ---- Damiao DM motor protocol (from official dm_ctrl h7 fdcan v1.1 SDK) ----
@@ -142,6 +143,7 @@ TRIG_HOME_US = 500.0  # home pulse (us)
 TRIG_HOLD_MS = 100
 
 last_swc = None
+servo_unlocked = False
 trig_active = False
 trig_deadline = 0.0
 
@@ -164,6 +166,14 @@ def float_to_uint(x, xmin, xmax, bits):
 
 def uint_to_float(x, xmin, xmax, bits):
     return x * (xmax - xmin) / ((1 << bits) - 1) + xmin
+
+
+def disable_servo():
+    global servo_unlocked, trig_active, trig_deadline
+    servo_unlocked = False
+    trig_active = False
+    trig_deadline = 0.0
+    pwm.duty_cycle = 0
 
 
 def set_pulse(us):
@@ -317,6 +327,7 @@ def stop_motor(reason, dest="fault"):
     phase = dest
     stop_reason = reason
     reset_center()
+    disable_servo()
     if running or reason == "dm_stop":
         # A queued disable is not proof the motor received it. Repeat after
         # restoring communications before allowing another enable sequence.
@@ -530,9 +541,11 @@ def on_feedback(now, fb):
 
 def on_rc(now, msg):
     global phase, last_rc, center_start, center_frames, target_pos, ramp_ms
-    global last_seq, last_swc, trig_active, trig_deadline
+    global last_seq, last_swc, servo_unlocked, trig_active, trig_deadline
     gap = (now - last_rc) if last_rc is not None else None
     if gap is None or gap > RC_GAP_MS:
+        if servo_unlocked:
+            disable_servo()
         last_swc = None
         reset_center()
     seq = msg.get("seq")
@@ -544,6 +557,7 @@ def on_rc(now, msg):
     swc = msg["swc"]
     # Never turn a switch state first seen after reconnect into an edge.
     if phase == "manual" and last_swc is not None and swc != last_swc:
+        servo_unlocked = True
         set_pulse(TRIG_ON_US)
         trig_active = True
         trig_deadline = now + TRIG_HOLD_MS
@@ -569,6 +583,17 @@ def on_rc(now, msg):
             rate = -stick_sign * (ry / 100.0) * rate_scale
             step = rate * min(gap, 40) / 1000.0
             target_pos = clamp_target(target_pos + step)
+
+
+def tick_servo(now):
+    global trig_active
+    if not servo_unlocked:
+        return
+    if phase != "manual" or last_rc is None or now - last_rc > RC_GAP_MS:
+        disable_servo()
+    elif trig_active and now >= trig_deadline:
+        set_pulse(TRIG_HOME_US)
+        trig_active = False
 
 
 def tick(now):
@@ -635,7 +660,6 @@ def process(line):
     global enabled, target_pos, current_pos, last_rc, last_send, kp, kd
     global motor_id, p_max, v_max, t_max, count, last_id
     global pos_upper, pos_lower, margin, stick_sign, rate_scale, deadzone
-    global last_swc, trig_active, trig_deadline
     global PULSE_MIN, PULSE_MAX, ANGLE_MIN, ANGLE_MAX, DIR
     global TRIG_ON_US, TRIG_HOME_US, TRIG_HOLD_MS
     try:
@@ -707,6 +731,8 @@ def process(line):
         reply = {"type": "dm_set", "seq": seq, "ok": True,
                  "motor_id": motor_id, "pos_upper": pos_upper, "pos_lower": pos_lower,
                  "kp": kp, "kd": kd, "rate_scale": rate_scale, "deadzone": deadzone}
+    elif t in ("servo_pwm", "servo_angle") and not servo_unlocked:
+        reply = {"type": t, "ok": False, "reason": "waiting_for_sw7"}
     elif t == "servo_pwm":
         us = msg.get("us", 1500)
         if isinstance(us, (int, float)):
@@ -722,7 +748,7 @@ def process(line):
         else:
             reply = {"type": "servo_angle", "seq": seq, "ok": False}
     elif t == "servo_off":
-        pwm.duty_cycle = 0
+        disable_servo()
         reply = {"type": "servo_off", "seq": seq, "ok": True}
     elif t == "servo_cfg":
         if isinstance(msg.get("pulse_min"), (int, float)):
@@ -751,15 +777,11 @@ def process(line):
 
 
 buf = bytearray()
-set_pulse(TRIG_HOME_US)
 while True:
     now = clock_ms()
-    if trig_active and now >= trig_deadline:
-        set_pulse(TRIG_HOME_US)
-        trig_active = False
-
     # Check timeouts before accepting data that may have been queued.
     tick(now)
+    tick_servo(now)
     if listener is not None and phase not in ("offline", "fault"):
         try:
             for _ in range(8):
