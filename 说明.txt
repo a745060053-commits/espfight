@@ -1,6 +1,12 @@
-2026-12-30 实机源码存档
+espfight v1.1.0 · 基于 2026-12-30 实机源码的修改版（已做离线模拟，未上板验证）
 CIRCUITPY/code.py 包含俯仰电机和舵机的控制逻辑。
 Orin/mark1_rc_bridge_fixed.py 是车载端遥控桥接脚本。
 仅含源码，未包含系统服务、固件和运行环境。请勿在带载通电状态下调试。
-0187c85fb716af741dc67f69c894cae020ceead01d4d8e78eadf0d8c63ca65de  CIRCUITPY/code.py
+原始存档见 Git 标签 v1.0.0。两个版本的文件路径和行为差异见 README.md。
+
+ESP32 运行 code.py 后，GPIO6 默认保持低电平。进入手动模式后，首次检测到 SW7 档位变化才开始输出舵机脉冲。遥控首帧仅记录档位。触发后仍按原逻辑定时复位并保持输出。
+遥控帧间隔超过 120 ms、停机或收到 servo_off 时，关闭舵机脉冲并取消待执行的复位。再次检测到有效 SW7 变化前，servo_pwm 和 servo_angle 返回 waiting_for_sw7。
+单独给舵机断电不会重置 ESP32 的输出状态。程序无法控制舵机自身的上电动作，也不读取舵机位置。
+
+2a79e05e5c2ff10e8390291829368830692327a49f09071346d2b2d34e4dfc3b  CIRCUITPY/code.py
 81130439ab8769fbde52539ddf0d5dd3f0ecd9f4887b61cf2d2121fb19e4a1c9  Orin/mark1_rc_bridge_fixed.py
