@@ -12,12 +12,13 @@ import traceback
 import tty
 
 RC_ID = 0x01E101B5
-# Linux puts a filter containing CAN_ERR_FLAG (0x20000000) on RX_ERR.
-# Match the extended data frame and all 29 ID bits, excluding that flag.
+# 匹配扩展数据帧的全部 29 位 ID，并排除远程请求帧。
+# 掩码不能带 CAN_ERR_FLAG (0x20000000)，否则 Linux 会将过滤器归入 RX_ERR。
 RC_MASK = socket.CAN_EFF_FLAG | getattr(socket, "CAN_RTR_FLAG", 0x40000000) | 0x1fffffff
+# Linux 经典 CAN 帧包含 ID 和标志、数据长度、3 字节填充、8 字节数据区。
 CAN_FRAME = struct.Struct("=IB3x8s")
 REMOTE_ON = CAN_FRAME.pack(socket.CAN_EFF_FLAG | 0x01E10115, 1, b"\x01")
-# Linux LP64 (Orin). Python 3.8 does not expose SO_TIMESTAMPNS on every build.
+# Orin 使用 Linux LP64。部分 Python 3.8 构建未提供 SO_TIMESTAMPNS，故保留数值 35。
 TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
 TIMESPEC = struct.Struct("@ll")
 MAX_AGE_NS = 100_000_000
@@ -32,6 +33,7 @@ def decode(frame):
     can_id, length, data = CAN_FRAME.unpack(frame)
     if can_id != (socket.CAN_EFF_FLAG | RC_ID) or length != 7:
         return None
+    # 首字节从低到高每两位表示一个开关，SW7 对应 swc。其余六字节为有符号轴值。
     switches, *axes = struct.unpack("B6b", data[:7])
     if any(abs(v) > 100 for v in axes):
         return None
@@ -57,6 +59,7 @@ def open_bus(name):
 
 def latest_frame(bus):
     """Drain queued samples. Never play out old stick or switch movements."""
+    # 读空接收队列，只检查最后一帧。即使该帧无效，也不回放先前的开关或摇杆动作。
     last = None
     while True:
         try:
@@ -68,6 +71,7 @@ def latest_frame(bus):
         for level, kind, stamp in control:
             if (level, kind) == (socket.SOL_SOCKET, TIMESTAMPNS) and len(stamp) >= TIMESPEC.size:
                 sec, ns = TIMESPEC.unpack_from(stamp)
+                # 内核接收时间戳使用系统时钟。丢弃时间戳缺失、超前或超过 100 ms 的帧。
                 received = sec * 1_000_000_000 + ns
                 if 0 <= time.time_ns() - received <= MAX_AGE_NS:
                     return decode(frame), received
@@ -75,10 +79,11 @@ def latest_frame(bus):
 
 
 def request_feedback(bus, now, request_at, valid_rc):
+    # 连续 1 秒没有有效遥控帧时请求恢复上报，之后每 2 秒重试一次。
     if valid_rc:
         return now + 1.0
     if now >= request_at:
-        bus.send(REMOTE_ON)  # Request RC reporting only.
+        bus.send(REMOTE_ON)  # 仅请求上报遥控数据。
         return now + 2.0
     return request_at
 
@@ -98,7 +103,7 @@ class ReplyLog:
                 self.file = open(REPLY_LOG, "ab", buffering=0)
             self.file.write(data)
         except OSError:
-            # Logging errors must not restart the chassis startup script.
+            # 写日志失败时关闭日志文件，避免因此重启底盘启动脚本。
             self.close()
 
     def close(self):
@@ -119,12 +124,14 @@ class Board:
     def connect(self, now):
         self.retry = now + 1.0
         if not self.path:
+            # 自动发现只接受唯一匹配的设备，后续重连沿用选定的路径。
             paths = glob.glob(USB_GLOB)
             if len(paths) != 1:
                 return
             self.path = paths[0]
         self.fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         tty.setraw(self.fd, termios.TCSANOW)
+        # 丢弃串口收发队列中的旧数据，每次连接都重新进行 can_status 握手。
         termios.tcflush(self.fd, termios.TCIOFLUSH)
         self.buffer = bytearray()
         self.repl = False
@@ -150,6 +157,7 @@ class Board:
             raise OSError("serial EOF")
         self.log.write(data)
         self.buffer.extend(data)
+        # 以最后出现的提示为准。进入交互控制台时暂停发送，脚本重启后重新握手。
         prompt = max(self.buffer.rfind(b">>> "), self.buffer.rfind(b"raw REPL"))
         boot = max(self.buffer.rfind(b"code.py output:"), self.buffer.rfind(b"soft reboot"))
         if prompt > boot:
@@ -167,6 +175,7 @@ class Board:
                 reply = json.loads(line)
             except (ValueError, RecursionError):
                 continue
+            # 只接受期限内类型和序号均匹配的应答。握手成功仅表明串口协议可用。
             if isinstance(reply, dict) and (reply.get("type"), reply.get("seq")) == self.pending:
                 if self.ready_since is None:
                     self.ready_since = time.time_ns()
@@ -179,10 +188,12 @@ class Board:
     def forward(self, now, values, received):
         if self.repl:
             return
+        # 一次只等待一条应答。等待期间不积压遥控帧，超过 0.5 秒由主循环重连。
         if self.pending is not None:
             if now >= self.deadline:
                 raise OSError("USB acknowledgement timeout")
             return
+        # 只转发握手完成后收到的遥控帧，发送前再次检查帧龄。
         if (self.ready_since is not None and values is not None
                 and received >= self.ready_since and 0 <= time.time_ns() - received <= MAX_AGE_NS):
             packet, sign, expected = values, 1, "mark1_rc_ack"
@@ -190,6 +201,7 @@ class Board:
             packet, sign, expected = {"type": "can_status"}, -1, "can_status"
         else:
             return
+        # 遥控帧用正序号，状态探测用负序号。同一毫秒内发包也要保持序号绝对值递增。
         self.seq = max(self.seq + 1, time.monotonic_ns() // 1_000_000)
         packet["seq"] = sign * self.seq
         raw = (json.dumps(packet, separators=(",", ":")) + "\n").encode("ascii")
@@ -209,6 +221,7 @@ def main():
     retry_bus = 0.0
     try:
         while True:
+            # CAN 与 USB 独立重试。超时和重连间隔使用单调时钟，避免系统校时影响计时。
             now = time.monotonic()
             if bus is None and now >= retry_bus:
                 try:
@@ -224,6 +237,7 @@ def main():
             sources = [s for s in (bus, board.fd) if s is not None]
             readable, _, _ = select.select(sources, [], [], 0.05)
             now = time.monotonic()
+            # 每轮清空上次采样。遥控中断时停止转发，失联保护由 ESP32 执行。
             values, received = None, 0
             if bus is not None:
                 try:
@@ -250,8 +264,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # Keep retrying inside this process. Restarting the service would also
-    # re-run the chassis start-up sequence, which a bridge failure must not do.
+    # 未处理的异常在进程内重试，避免重启服务时再次执行底盘启动流程。
     while True:
         try:
             main()

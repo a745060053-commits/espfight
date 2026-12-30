@@ -1,6 +1,8 @@
+# ESP32-S3 控制端。主循环先检查超时，再处理电机反馈和 Orin 的串口消息。
+# 俯仰电机通过 CAN 闭环控制，GPIO6 仅向舵机发送 PWM，无法读回舵机位置。
 import supervisor
 supervisor.status_bar.console = False
-supervisor.runtime.autoreload = False  # USB file writes must not restart a moving drive
+supervisor.runtime.autoreload = False  # 防止 USB 写文件时控制程序意外重启
 import time
 import json
 import struct
@@ -15,19 +17,20 @@ link.write_timeout = 0.010
 
 
 def report(msg):
-    # A missing USB reader must not block the motor watchdog.
+    # 限制 USB 写入等待时间。即使上位机不读回包，也要继续检查电机超时。
     try:
         link.write((json.dumps(msg) + "\n").encode())
     except OSError:
         pass
 
-# ---- CAN: GPIO4=RX, GPIO5=TX, 1 Mbps. silent=False so we can TX to the motor. ----
+# ---- 电机 CAN 总线：GPIO4 接收，GPIO5 发送，速率 1 Mbps，允许主动发帧 ----
 can = None
 listener = None
 
 
 def open_can():
     global can, listener
+    # 总线故障恢复时，先释放旧监听器，再重建控制器和非阻塞监听器。
     if listener is not None:
         listener.deinit()
         listener = None
@@ -39,18 +42,19 @@ def open_can():
 
 
 def clock_ms():
-    # Integer intervals keep the 5 ms loop usable after long idle periods.
+    # 用单调时钟的整数毫秒值，避免长时间运行后浮点精度影响 5 ms 控制周期。
     return time.monotonic_ns() // 1000000
 
-# ---- PWM servo on GPIO6: 50 Hz, pulse 500-3000 us ----
-# Stay low until a manual SW7 change. Even a home pulse can cause motion.
+# ---- GPIO6 舵机输出，50 Hz，每周期 20 ms ----
+# 复位脉冲也可能引起转动。这里以零占空比启动，等手动模式下 SW7 变化。
 pwm = pwmio.PWMOut(pin.GPIO6, frequency=50, duty_cycle=0)
 
-# ---- Damiao DM motor protocol (from official dm_ctrl h7 fdcan v1.1 SDK) ----
+# ---- 达妙 DM 电机协议，参考官方 dm_ctrl h7 fdcan v1.1 SDK ----
 MIT_MODE = 0x000
 KP_MIN, KP_MAX = 0.0, 500.0
 KD_MIN, KD_MAX = 0.0, 5.0
 
+# 寄存器号对应参数名和数据类型。True 按无符号 32 位整数解码，False 按浮点数解码。
 RID = {
     0: ("uv", False), 1: ("kt", False), 2: ("ot", False), 3: ("oc", False),
     4: ("acc", False), 5: ("dec", False), 6: ("max_spd", False),
@@ -68,42 +72,44 @@ RID = {
     55: ("dir", False), 80: ("p_m", False), 81: ("x_out", False),
 }
 
-# ---- motor config (defaults, overridable via dm_set / dm_read_all) ----
+# ---- 电机默认地址和量程，可由 dm_set 修改或由 dm_read_all 读回更新 ----
 motor_id = 0x01
 p_max = 12.5
 v_max = 10.0
 t_max = 28.0
 
-# Manual targets are independent of home and mechanical protection.
-MANUAL_UPPER = 1.6580627893946132  # 95 deg
-MANUAL_LOWER = 2.4085543677521746  # 138 deg
-pos_upper = 1.5447963267948965  # 88.5103 deg hard limit
-pos_lower = 2.617994   # 150.00 deg
-margin = 0.026         # ~1.5 deg soft margin inside the physical stops
-stick_sign = 1.0       # +1: stick up (ry>0) -> move toward upper; -1 flips
+# 位置统一用弧度。此机构越往上，位置数值越小。
+# 手动目标范围、反馈越界停机阈值和自动回位点分别设置。
+MANUAL_UPPER = 1.6580627893946132  # 手动上限 95°
+MANUAL_LOWER = 2.4085543677521746  # 手动下限 138°
+pos_upper = 1.5447963267948965  # 上侧越界阈值约 88.51°
+pos_lower = 2.617994   # 下侧越界阈值约 150°
+margin = 0.026         # 在两端阈值内各预留约 1.5°
+stick_sign = 1.0       # +1 表示上推摇杆（ry > 0）时向上运动，-1 反向
 
-# position control gains (MIT: tau = kp*(pos_des-pos) + kd*(vel_des-vel))
+# MIT 模式的位置和速度增益。反馈控制项为 kp × 位置误差 + kd × 速度误差。
 kp = 500.0
 kd = 5.0
 
-# rate control: stick deflection -> target velocity
-rate_scale = 0.6       # rad/s at full stick (ry=+-100)
-deadzone = 5           # |ry| <= deadzone -> hold
+# 摇杆偏移决定目标位置的变化速率，回中后保持上一次目标。
+rate_scale = 0.6       # 摇杆推满时的目标变化速率，单位 rad/s
+deadzone = 5           # |ry| 不超过此值时不更新目标位置
 
-# Home is the same MIT coordinate as the original upper stick stop (100.45 deg).
-# Recovery outside the normal limits is for a freely rotating, unloaded axis.
-HOME_RETREAT_RAD = 0.026179938779914945  # 1.5 degrees
+# 自动回位点由 home() 单独定义。越界起步恢复仅适用于能自由转动的空载轴。
+HOME_RETREAT_RAD = 0.026179938779914945  # 相对最小回位误差允许反向偏离约 1.5°
 HOME_RATE = 0.18         # rad/s
 HOME_ACCEL = 0.50        # rad/s^2
 HOME_KP, HOME_KD = 200.0, 2.0
-HOME_BAND = 0.02094      # ~1.2 degrees around the nominal upper target
+HOME_BAND = 0.02094      # 距回位点约 1.2° 以内才可能判定到位
 SETTLE_MS = 250
-HOME_LEAD = 0.035        # max setpoint lead over measured position
+HOME_LEAD = 0.035        # 限制回位目标相对实测位置的最大偏差，单位 rad
 CENTER_MS = 600
-RC_GAP_MS = 120
-FB_TIMEOUT_MS = 120
+RC_GAP_MS = 120          # 遥控帧间隔，影响舵机锁定、摇杆回中和使能回位
+FB_TIMEOUT_MS = 120     # 独立检查电机反馈是否过期
 ENABLE_TIMEOUT_MS = 250
 MASTER_ID = 0
+# 正常流程：offline → wait_center → enabling → homing → ready → manual。
+# offline 会定时重试。fault 锁定故障，即使总线恢复也不会自动重新使能。
 phase = "offline"
 next_probe = 0
 needs_disable = False
@@ -124,30 +130,32 @@ step_speed = 0.0
 home_side = 0
 enabled = False
 target_pos = None
-current_pos = None     # latest feedback position (rad)
+current_pos = None     # 电机最近一次反馈的位置，单位 rad
 last_rc = None
 last_send = 0
-RC_TIMEOUT_MS = 2000
+RC_TIMEOUT_MS = 2000   # 手动模式下俯仰电机的遥控失联阈值，与舵机的 120 ms 分开
 last_fb_log = 0
 
-# ---- servo config / state ----
+# ---- 舵机配置与状态 ----
+# 这组角度和方向只用于 servo_angle 的线性换算，不能据此推断真实机械行程。
 PULSE_MIN = 500.0
 PULSE_MAX = 2500.0
 ANGLE_MIN = 0.0
 ANGLE_MAX = 360.0
 DIR = -1.0
 
-# SW7 (swc) trigger: on change, swing to TRIG_ON_US, hold, return to TRIG_HOME_US
-TRIG_ON_US = 2500.0   # trigger pulse (us)
-TRIG_HOME_US = 500.0  # home pulse (us)
+# SW7 对应遥控帧中的 swc，直接使用脉宽，不经过角度换算。
+TRIG_ON_US = 2500.0   # 动作脉宽，单位 μs
+TRIG_HOME_US = 500.0  # 动作结束后的复位脉宽，单位 μs
 TRIG_HOLD_MS = 100
 
+# last_swc 为 None 时下一帧只建立档位基准。解锁后，只有定时动作期间 trig_active 才为真。
 last_swc = None
 servo_unlocked = False
 trig_active = False
 trig_deadline = 0.0
 
-# monitor compat
+# 遥控帧校验字段和 CAN 监控计数
 switches = ("swa", "swb", "swc", "swd")
 axes = ("lx", "ly", "rx", "ry", "knob_l", "knob_r")
 count = 0
@@ -169,6 +177,7 @@ def uint_to_float(x, xmin, xmax, bits):
 
 
 def disable_servo():
+    # 同时取消复位计时，防止关闭后被旧定时器重新写入脉冲。零占空比不会切断电源。
     global servo_unlocked, trig_active, trig_deadline
     servo_unlocked = False
     trig_active = False
@@ -177,6 +186,7 @@ def disable_servo():
 
 
 def set_pulse(us):
+    # 先限制脉宽，再按 20 000 μs 周期换算为 CircuitPython 的 16 位占空比。
     us = max(500, min(3000, us))
     pwm.duty_cycle = int(us / 20000.0 * 65535)
     return us
@@ -193,6 +203,7 @@ def set_angle(deg):
 
 
 def send_mit(pos, vel, kp_, kd_, tor=0.0):
+    # 8 字节依次承载 16 位位置和各 12 位的速度、kp、kd、力矩，部分字段跨字节。
     pos_t = float_to_uint(pos, -p_max, p_max, 16)
     vel_t = float_to_uint(vel, -v_max, v_max, 12)
     kp_t = float_to_uint(kp_, KP_MIN, KP_MAX, 12)
@@ -241,6 +252,7 @@ def send_read(rid):
 
 
 def read_register(rid, timeout_ms=80):
+    # 只接受指定电机和寄存器的 0x33 回包，避免把普通运动反馈当成参数值。
     if not send_read(rid):
         return None, None
     deadline = clock_ms() + timeout_ms
@@ -256,6 +268,7 @@ def read_register(rid, timeout_ms=80):
 
 
 def parse_feedback(data):
+    # 首字节高四位为电机状态，低四位为电机 ID。后续位置、速度和力矩按量程还原。
     p_int = (data[1] << 8) | data[2]
     v_int = (data[3] << 4) | (data[4] >> 4)
     t_int = ((data[4] & 0xF) << 8) | data[5]
@@ -293,6 +306,7 @@ def do_read_all():
 
 
 def clamp_target(t):
+    # 取手动范围与留出机械余量后范围的交集。这里限制的是目标，实测越界由 on_feedback 处理。
     lo = max(MANUAL_UPPER, pos_upper + margin)
     hi = min(MANUAL_LOWER, pos_lower - margin)
     if t < lo:
@@ -309,11 +323,12 @@ def reset_center():
 
 
 def neutral(msg):
+    # 回中只检查两根摇杆的四个轴，不要求旋钮或拨杆处于特定位置。
     return all(abs(msg[k]) <= deadzone for k in ("lx", "ly", "rx", "ry"))
 
 
 def home():
-    return 1.753183  # independent automatic home, 100.45 deg
+    return 1.753183  # 俯仰电机的独立回位点，约 100.45°，与舵机复位无关
 
 
 def stop_motor(reason, dest="fault"):
@@ -329,8 +344,7 @@ def stop_motor(reason, dest="fault"):
     reset_center()
     disable_servo()
     if running or reason == "dm_stop":
-        # A queued disable is not proof the motor received it. Repeat after
-        # restoring communications before allowing another enable sequence.
+        # 帧进入发送队列不能证明电机已经失能。恢复通信后由 probe 核实实际状态。
         needs_disable = True
         send_mit(0.0, 0.0, 0.0, 0.0, 0.0)
         send_disable()
@@ -346,8 +360,7 @@ def read_value(rid):
 
 
 def request_state():
-    # The 0xCC status request is supported by this motor even when disabled.
-    # Always consume a new reply, never cached feedback from before a reconnect.
+    # 该电机失能时也支持 0xCC 状态查询。重新发起请求，避免沿用断连前保存的位置。
     try:
         can.send(canio.Message(id=0x7ff, data=bytes([motor_id, 0, 0xcc, 0, 0, 0, 0, 0])))
         deadline = clock_ms() + 45
@@ -373,8 +386,7 @@ def can_ok():
 
 def probe(now):
     global phase, next_probe, repairs, stop_reason, needs_disable, last_send_err
-    # Only probe while stopped. BUS_OFF recovery on S3 requires a new
-    # controller and listener, followed by an actual motor response.
+    # 仅在停止控制时探测。S3 发生 BUS_OFF 后重建 CAN，再用寄存器和状态回包确认链路。
     next_probe = now + 1000
     latched = phase == "fault"
     try:
@@ -387,14 +399,13 @@ def probe(now):
         if not state:
             raise ValueError("no_status_reply")
         if state["state"] == 1:
-            # An independent ESP32 restart need not cut power to the drive.
-            # Revoke any previous enable even if no radio is present yet.
+            # ESP32 单独重启时电机可能仍在保持旧目标。无需等待遥控器，先请求失能。
             needs_disable = True
             reset_center()
             if not send_disable():
                 raise ValueError("disable_tx")
             time.sleep(0.008)
-            # Drain the reply to disable before asking for actual state.
+            # 先用寄存器读操作消耗失能回包，再主动查询状态确认结果。
             if read_value(8) != motor_id:
                 raise ValueError("disable_check")
             state = request_state()
@@ -419,7 +430,7 @@ def probe(now):
 
 def begin_enable(now):
     global phase, start_pos, enable_time, last_send, stop_reason, last_send_err
-    # Validate addressing, mode and scaling before sending a single enable.
+    # 使能前核对电机 ID、模式、三项量程和当前位置，避免按错误量程解释控制指令。
     values = [read_value(r) for r in (8, 10, 21, 22, 23, 80)]
     if None in values or not can_ok():
         stop_motor("preflight_no_reply", "offline")
@@ -431,6 +442,7 @@ def begin_enable(now):
             < pos_lower - margin < pos_lower < p_max and kp > 0 and kd > 0):
         stop_motor("check_motor_config")
         return
+    # 读寄存器会占用时间。检查过久时，原来用于判断摇杆回中的遥控帧可能已过期。
     if clock_ms() - now >= RC_GAP_MS:
         reset_center()
         return
@@ -439,7 +451,7 @@ def begin_enable(now):
         stop_motor("preflight_no_status", "offline")
         return
     if fresh["state"] == 1:
-        # A controller reset may leave a powered motor holding an old target.
+        # 若电机在本次使能前已经运行，先撤销旧使能，再从离线探测开始。
         send_disable()
         stop_motor("unexpected_enabled", "offline")
         return
@@ -463,6 +475,7 @@ def start_home(now, fb):
     global phase, enabled, target_pos, home_side, home_deadline, last_send
     global captured, best_error, settle_start, step_speed
     pos = fb["pos"]
+    # 用使能后的首帧核对起始位置和转速。初始目标跟随实测位置，之后由 tick 逐步推进。
     if abs(pos - start_pos) > 0.08 or abs(fb["vel"]) > 0.3:
         stop_motor("unstable_start")
         return
@@ -497,7 +510,7 @@ def on_feedback(now, fb):
         start_home(now, fb)
         return
     if phase in ("homing", "ready"):
-        # Only the side on which we started may be outside the hard limits.
+        # 只容许从起步时已越界的那一侧返回。一旦回到范围内，再次越界就停机。
         if pos_upper <= pos <= pos_lower:
             home_side = 0
         if ((pos < pos_upper and home_side != -1)
@@ -505,6 +518,7 @@ def on_feedback(now, fb):
             stop_motor("home_limit")
             return
         err = abs(pos - home())
+        # 记录离回位点最近的一次距离，检测缓慢累积的反向偏离。
         best_error = min(best_error, err)
         if err > best_error + HOME_RETREAT_RAD or abs(fb["vel"]) > 0.8:
             last_target = target_pos
@@ -515,8 +529,8 @@ def on_feedback(now, fb):
                     "retreat_trip": err > best_error + HOME_RETREAT_RAD,
                     "speed_trip": abs(fb["vel"]) > 0.8, "captured": captured})
             return
-        # The loaded axis needs a position error to support gravity.
-        # Never replace the command with the measured position at capture.
+        # 目标已到回位点、实测误差和速度都足够小，且持续稳定一段时间，才进入 ready。
+        # 负载可能需要位置误差来抵抗重力，所以到位后保留原目标，不用实测值覆盖。
         captured = (target_pos == home() and err <= HOME_BAND
                     and abs(fb["vel"]) < 0.06)
         if captured:
@@ -543,19 +557,22 @@ def on_rc(now, msg):
     global phase, last_rc, center_start, center_frames, target_pos, ramp_ms
     global last_seq, last_swc, servo_unlocked, trig_active, trig_deadline
     gap = (now - last_rc) if last_rc is not None else None
+    # 跨越通信间断时无法判断拨杆何时变化，丢弃旧档位和累计的回中时间。
     if gap is None or gap > RC_GAP_MS:
         if servo_unlocked:
             disable_servo()
         last_swc = None
         reset_center()
     seq = msg.get("seq")
+    # 重复帧不能刷新遥控超时。序号回退仅在停机等待且长时间失联后才允许。
     if isinstance(seq, int) and last_seq is not None and seq <= last_seq:
         if seq == last_seq or phase not in ("wait_center", "offline") or gap is None or gap <= RC_TIMEOUT_MS:
             return
     last_seq = seq if isinstance(seq, int) else None
     last_rc = now
     swc = msg["swc"]
-    # Never turn a switch state first seen after reconnect into an edge.
+    # 首帧只记录档位。手动模式下双向拨动都触发，保持不变不会重复动作。
+    # 在复位之前再次拨动会改写截止时间，从最近一次变化重新计时。
     if phase == "manual" and last_swc is not None and swc != last_swc:
         servo_unlocked = True
         set_pulse(TRIG_ON_US)
@@ -563,6 +580,7 @@ def on_rc(now, msg):
         trig_deadline = now + TRIG_HOLD_MS
     last_swc = swc
 
+    # 两次回中都要求持续时间和有效帧数达标。第一次允许使能，回位后第二次才交给手动控制。
     if phase in ("wait_center", "ready"):
         if not neutral(msg):
             reset_center()
@@ -581,23 +599,27 @@ def on_rc(now, msg):
         ry = msg["ry"]
         if abs(ry) > deadzone:
             rate = -stick_sign * (ry / 100.0) * rate_scale
+            # 限制单帧积分时间，避免通信抖动造成目标位置突跳。
             step = rate * min(gap, 40) / 1000.0
             target_pos = clamp_target(target_pos + step)
 
 
 def tick_servo(now):
     global trig_active
+    # 失联或退出手动模式时优先关闭 PWM，即使复位计时也刚好到期。
     if not servo_unlocked:
         return
     if phase != "manual" or last_rc is None or now - last_rc > RC_GAP_MS:
         disable_servo()
     elif trig_active and now >= trig_deadline:
+        # 到时切换到持续的复位脉冲。计时结束只表示已下发指令，无法确认舵机实际到位。
         set_pulse(TRIG_HOME_US)
         trig_active = False
 
 
 def tick(now):
     global phase, last_send, target_pos, step_speed, ramp_ms
+    # 故障锁定期间只允许核实失能状态，不进入常规控制流程。
     if phase == "fault":
         if needs_disable and now >= next_probe:
             probe(now)
@@ -619,7 +641,7 @@ def tick(now):
         if now - enable_time > ENABLE_TIMEOUT_MS:
             stop_motor("enable_timeout", "offline")
         elif now - last_send >= 20:
-            # Solicit a fresh state report without applying a position step.
+            # 等待使能确认时以零位置增益请求反馈，避免给出位置阶跃。
             if not send_mit(start_pos, 0.0, 0.0, 0.8):
                 stop_motor("enable_query_tx", "offline")
             last_send = now
@@ -636,14 +658,16 @@ def tick(now):
             return
         dt = min(dt_ms, 20) / 1000.0
         delta = home() - target_pos
+        # 速度同时受回位限速、加速上限和剩余距离所允许的制动速度约束。
         step_speed = min(HOME_RATE, step_speed + HOME_ACCEL * dt,
                          (2.0 * HOME_ACCEL * abs(delta)) ** 0.5)
         step = max(0.0001, step_speed * dt)
         candidate = home() if abs(delta) <= step else target_pos + (step if delta > 0 else -step)
+        # 实测位置没有跟上时暂停推进目标。
         if abs(candidate - current_pos) <= HOME_LEAD:
             target_pos = candidate
-    # Smoothstep over 900 ms has the old 600 ms linear ramp's peak slope.
-    # Cap ramp progress after a late tick. Keep the same position command.
+    # 手动接管时用 900 ms 平滑过渡增益，峰值斜率与原 600 ms 线性过渡相同。
+    # 单次最多推进 10 ms，避免循环延迟时增益突变。过渡本身不改变位置目标。
     blend = 0.0
     if phase == "manual":
         ramp_ms = min(900, ramp_ms + min(dt_ms, 10))
@@ -657,6 +681,7 @@ def tick(now):
 
 
 def process(line):
+    # 串口每行一个 JSON 对象。seq 用于 Orin 匹配应答，遥控帧还用它过滤重复消息。
     global enabled, target_pos, current_pos, last_rc, last_send, kp, kd
     global motor_id, p_max, v_max, t_max, count, last_id
     global pos_upper, pos_lower, margin, stick_sign, rate_scale, deadzone
@@ -678,6 +703,7 @@ def process(line):
             return
         on_rc(clock_ms(), msg)
         swc, ry = msg["swc"], msg["ry"]
+        # ACK 的 trig 表示动作计时是否进行中，enabled 表示俯仰电机使能状态。
         reply = {"type": "mark1_rc_ack", "seq": seq, "swc": swc, "trig": trig_active,
                  "ry": ry, "target": target_pos, "enabled": enabled, "phase": phase}
 
@@ -731,6 +757,7 @@ def process(line):
         reply = {"type": "dm_set", "seq": seq, "ok": True,
                  "motor_id": motor_id, "pos_upper": pos_upper, "pos_lower": pos_lower,
                  "kp": kp, "kd": kd, "rate_scale": rate_scale, "deadzone": deadzone}
+    # 串口直接控制也受 SW7 解锁条件约束，配置命令 servo_cfg 只更新内存中的参数。
     elif t in ("servo_pwm", "servo_angle") and not servo_unlocked:
         reply = {"type": t, "ok": False, "reason": "waiting_for_sw7"}
     elif t == "servo_pwm":
@@ -779,11 +806,12 @@ def process(line):
 buf = bytearray()
 while True:
     now = clock_ms()
-    # Check timeouts before accepting data that may have been queued.
+    # 先执行超时保护，再处理排队的数据，避免旧帧掩盖一次通信中断。
     tick(now)
     tick_servo(now)
     if listener is not None and phase not in ("offline", "fault"):
         try:
+            # 每轮最多处理 8 帧，让串口读取和下一次超时检查有机会运行。
             for _ in range(8):
                 if not listener.in_waiting():
                     break
@@ -796,7 +824,7 @@ while True:
                     continue
                 if (f.data[0] & 15) != motor_id:
                     continue
-                # A valid enabled position may have 0x33 as its low byte.
+                # 位置低字节也可能是 0x33，须结合前两个字节识别寄存器回复。
                 if f.data[0] == motor_id and f.data[1] == 0 and f.data[2] == 0x33:
                     continue
                 on_feedback(clock_ms(), parse_feedback(f.data))
@@ -806,6 +834,7 @@ while True:
             last_send_err = repr(exc)
             stop_motor("receive_error", "offline")
 
+    # 分块读取，跨循环保留未结束的行，收到换行符后再交给 process。
     data = link.read(128)
     if data:
         for b in data:

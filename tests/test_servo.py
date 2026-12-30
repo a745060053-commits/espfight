@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "CIRCUITPY" / "code.py"
-# Run startup once per board and step the original infinite loop one pass at a time.
+# 将源码拆成初始化和主循环两部分。每块模拟板只初始化一次，每次 step 执行一轮或多轮循环。
 module = ast.parse(SOURCE.read_bytes(), filename=str(SOURCE))
 loop = module.body.pop()
 if not isinstance(loop, ast.While):
@@ -21,6 +21,7 @@ STEP = compile(ast.Module(body=loop.body, type_ignores=[]), str(SOURCE), "exec")
 
 
 class PWM:
+    # 保存每次占空比写入，防止只检查最终值而漏掉短暂的启动脉冲。
     def __init__(self, pin, frequency, duty_cycle):
         self.frequency = frequency
         self.history = []
@@ -56,11 +57,12 @@ class Board:
         with patch.dict(sys.modules, modules):
             exec(STARTUP, self.state)
         self.pwm = self.state["pwm"]
-        # Isolate the pitch motor. Keep the real RC parser, servo timer and stop logic.
+        # 隔离俯仰电机控制，使用源码中的遥控解析、舵机定时和停机逻辑。
         self.state.update(tick=lambda now: None, send_disable=lambda: True,
                           send_mit=lambda *args: True)
 
     def step(self, ms, **command):
+        # 虚拟时钟只前进一次。若一行 JSON 超过单次读取长度，在同一时刻继续读取。
         self.now += ms
         data = json.dumps(command).encode() + b"\n" if command else b""
         stream = BytesIO(data)
@@ -77,6 +79,7 @@ class Board:
         return self.step(ms, **frame)
 
     def manual(self, swc=0):
+        # 从 ready 开始，每 20 ms 一帧。首帧开始计时，第 11 帧恰好满足 200 ms 回中条件。
         self.state.update(phase="ready", enabled=True)
         for _ in range(11):
             reply = self.rc(swc)
@@ -125,6 +128,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(board.pwm.pulse_us, 2500)
 
     def test_gap_boundary_is_strictly_over_120_ms(self):
+        # 120 ms 仍是连续帧，121 ms 必须重新建立 SW7 档位基准。
         for delay, expected in ((120, 2500), (121, 0)):
             with self.subTest(delay=delay):
                 board = Board()
