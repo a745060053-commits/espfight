@@ -1,0 +1,6 @@
+2026-12-30 实机源码存档
+CIRCUITPY/code.py 包含俯仰电机和舵机的控制逻辑。
+Orin/mark1_rc_bridge_fixed.py 是车载端遥控桥接脚本。
+仅含源码，未包含系统服务、固件和运行环境。请勿在带载通电状态下调试。
+0187c85fb716af741dc67f69c894cae020ceead01d4d8e78eadf0d8c63ca65de  CIRCUITPY/code.py
+81130439ab8769fbde52539ddf0d5dd3f0ecd9f4887b61cf2d2121fb19e4a1c9  Orin/mark1_rc_bridge_fixed.py
